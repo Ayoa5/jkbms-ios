@@ -15,6 +15,7 @@ final class BmsViewModel: ObservableObject {
     @Published var devices: [BleManager.Device] = []
     @Published var savedDevices: [SavedDevice] = []
     @Published var deviceInfo: DeviceInfo?
+    @Published var diagnosticText: String = ""
     @Published var powerHistory: [PowerSample] = []
 
     @Published var fullRangeKm: Double
@@ -90,14 +91,14 @@ final class BmsViewModel: ObservableObject {
     var statusShortText: String {
         switch connectionState {
         case .streaming: return "实时"
-        case .connected: return "读取中…"
-        case .connecting: return "连接中…"
-        case .reconnecting: return "重连中…"
-        case .scanning: return "扫描中…"
-        case .authFailed: return "密码错误"
-        case .bluetoothUnavailable: return "蓝牙不可用"
-        case .failed: return "连接失败"
-        case .disconnected: return data != nil ? "离线缓存" : "未连接"
+        case .connected: return "握手"
+        case .connecting: return "连接"
+        case .reconnecting: return "重连"
+        case .scanning: return "扫描"
+        case .authFailed: return "密码错"
+        case .bluetoothUnavailable: return "无蓝牙"
+        case .failed: return "失败"
+        case .disconnected: return data != nil ? "离线" : "未连"
         }
     }
 
@@ -269,6 +270,10 @@ final class BmsViewModel: ObservableObject {
 
         ble.onDeviceInfo = { [weak self] info in
             self?.deviceInfo = info
+        }
+
+        ble.onDiagnostic = { [weak self] msg in
+            self?.diagnosticText = msg
         }
 
         ble.onConnectedDevice = { [weak self] id, name in

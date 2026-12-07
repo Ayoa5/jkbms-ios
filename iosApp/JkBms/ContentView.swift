@@ -156,16 +156,14 @@ private struct ConnectionStatusPill: View {
                     .fill(dotColor)
                     .frame(width: 7, height: 7)
                 Text(vm.statusShortText)
-                    .font(.caption.weight(.medium))
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(.primary)
+                    .lineLimit(1)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color(.secondarySystemGroupedBackground))
-            .clipShape(Capsule())
+            .fixedSize(horizontal: true, vertical: false)
         }
         .buttonStyle(.plain)
     }
@@ -176,16 +174,30 @@ private struct EmptyConnectView: View {
     @ObservedObject var vm: BmsViewModel
     let onOpenSettings: () -> Void
 
+    private var cardHeadline: String {
+        switch vm.connectionState {
+        case .scanning: return "正在搜索附近的极空保护板…"
+        case .connecting, .reconnecting: return "正在连接保护板…"
+        case .connected: return "已连接，等待保护板回传数据…"
+        default: return "连接极空 BMS 保护板"
+        }
+    }
+
     var body: some View {
         VStack(spacing: 14) {
             // 引导主卡
             VStack(spacing: 12) {
-                Image(systemName: vm.isScanning ? "dot.radiowaves.left.and.right" : "bolt.batteryblock.fill")
-                    .font(.system(size: 38))
-                    .foregroundStyle(vm.isScanning ? .blue : .green)
-                    .symbolEffect(.pulse, isActive: vm.isScanning)
+                if vm.connectionState.isBusy || vm.connectionState.isConnectedLike {
+                    ProgressView()
+                        .controlSize(.large)
+                        .padding(.vertical, 6)
+                } else {
+                    Image(systemName: "bolt.batteryblock.fill")
+                        .font(.system(size: 38))
+                        .foregroundStyle(.green)
+                }
 
-                Text(vm.isScanning ? "正在搜索附近的极空保护板…" : "连接极空 BMS 保护板")
+                Text(cardHeadline)
                     .font(.headline)
 
                 Text(vm.statusDetailText)
@@ -193,9 +205,23 @@ private struct EmptyConnectView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
 
+                if !vm.diagnosticText.isEmpty {
+                    Text(vm.diagnosticText)
+                        .font(.caption2)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.primary.opacity(0.05))
+                        .clipShape(Capsule())
+                }
+
                 HStack(spacing: 10) {
                     if vm.isScanning {
                         Button("停止扫描") { vm.stopScan() }
+                            .buttonStyle(.bordered)
+                    } else if vm.connectionState.isBusy || vm.connectionState.isConnectedLike {
+                        Button("取消连接", role: .destructive) { vm.disconnect() }
                             .buttonStyle(.bordered)
                     } else {
                         Button {

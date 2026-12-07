@@ -44,12 +44,15 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
 
     static let serviceUUID = CBUUID(string: "FFE0")
     static let charUUID = CBUUID(string: "FFE1")
+    static let writeFallbackCharUUID = CBUUID(string: "FFE2")
 
     var onStateChange: ((ConnectionState) -> Void)?
     var onData: ((BmsData) -> Void)?
     var onDeviceInfo: ((DeviceInfo) -> Void)?
     var onDevices: (([Device]) -> Void)?
     var onConnectedDevice: ((String, String) -> Void)?
+    /// 底层握手与收包诊断摘要（便于快速定位连接卡点）
+    var onDiagnostic: ((String) -> Void)?
 
     /// 是否在读取实时数据前强制通过 0x97 校验密码（默认关闭以实现免蜂鸣秒连）
     var requirePasswordCheck: Bool = false
@@ -67,14 +70,18 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
 
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
-    private var ioChar: CBCharacteristic?
+    private var writeChar: CBCharacteristic?
+    private var notifyChar: CBCharacteristic?
     private var buffer: [UInt8] = []
     private var frameCounter: UInt8 = 0
     private var authenticated = true
     private var receivedFirstDataFrame = false
-    private var deviceInfoRequested = false
+    private var deviceInfoReceived = false
     private var legacy24S = false
     private var latestDeviceInfo: DeviceInfo?
+    private var totalRxBytes = 0
+    private var crcFailCount = 0
+    private var triedFallbackDiscoverAllChars = false
 
     private var found: [String: Device] = [:]
     private var peripherals: [String: CBPeripheral] = [:]
@@ -237,10 +244,13 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             central.cancelPeripheralConnection(p)
         }
         peripheral = nil
-        ioChar = nil
+        writeChar = nil
+        notifyChar = nil
         buffer.removeAll()
         receivedFirstDataFrame = false
-        deviceInfoRequested = false
+        deviceInfoReceived = false
+        totalRxBytes = 0
+        crcFailCount = 0
         state = .disconnected
     }
 
@@ -283,14 +293,19 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         stopTimers()
         connectTimeoutWork?.cancel()
         buffer.removeAll()
-        ioChar = nil
+        writeChar = nil
+        notifyChar = nil
         receivedFirstDataFrame = false
-        deviceInfoRequested = false
+        deviceInfoReceived = false
+        triedFallbackDiscoverAllChars = false
+        totalRxBytes = 0
+        crcFailCount = 0
         latestDeviceInfo = nil
         authenticated = !requirePasswordCheck
         peripheral = p
         p.delegate = self
 
+        onDiagnostic?("发起 BLE 连接…")
         state = isReconnect ? .reconnecting(targetDeviceName) : .connecting(targetDeviceName)
         central.connect(p, options: nil)
 
@@ -350,6 +365,7 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         }
         state = .connected(targetDeviceName)
         onConnectedDevice?(p.identifier.uuidString, targetDeviceName)
+        onDiagnostic?("已建链，发现 0xFFE0 服务…")
         // 定向发现 0xFFE0 服务
         p.discoverServices([Self.serviceUUID])
     }
@@ -368,7 +384,8 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         connectTimeoutWork?.cancel()
         stopTimers()
-        ioChar = nil
+        writeChar = nil
+        notifyChar = nil
         buffer.removeAll()
         receivedFirstDataFrame = false
 
@@ -388,27 +405,42 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             state = .failed("未发现极空服务 (0xFFE0)")
             return
         }
-        // 定向只发现 0xFFE1，减少 GATT 往返延迟
-        p.discoverCharacteristics([Self.charUUID], for: s)
+        onDiagnostic?("发现 0xFFE1/0xFFE2 特征…")
+        // 定向发现 FFE1/FFE2（避免枚举无关特征，同时兼容读写分离模块）
+        p.discoverCharacteristics([Self.charUUID, Self.writeFallbackCharUUID], for: s)
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
-        guard error == nil, let chs = s.characteristics, !chs.isEmpty else {
+        guard error == nil else {
+            state = .failed("发现特征失败：\(error?.localizedDescription ?? "未知")")
+            return
+        }
+        let chs = s.characteristics ?? []
+        if chs.isEmpty && !triedFallbackDiscoverAllChars {
+            triedFallbackDiscoverAllChars = true
+            p.discoverCharacteristics(nil, for: s)
+            return
+        }
+        guard !chs.isEmpty else {
             state = .failed("未找到数据特征 (0xFFE1)")
             return
         }
-        let target = chs.first(where: { $0.uuid == Self.charUUID })
-            ?? chs.first(where: { $0.properties.contains(.notify) || $0.properties.contains(.indicate) })
-        guard let ch = target else {
+        let ffe1 = chs.first(where: { $0.uuid == Self.charUUID })
+        notifyChar = ffe1 ?? chs.first(where: { $0.properties.contains(.notify) || $0.properties.contains(.indicate) })
+        writeChar = (ffe1 != nil && (ffe1!.properties.contains(.writeWithoutResponse) || ffe1!.properties.contains(.write)))
+            ? ffe1
+            : chs.first(where: { $0.properties.contains(.writeWithoutResponse) || $0.properties.contains(.write) }) ?? notifyChar
+
+        guard let n = notifyChar, writeChar != nil else {
             state = .failed("特征不支持通知读写")
             return
         }
-        ioChar = ch
-        p.setNotifyValue(true, for: ch)
+        onDiagnostic?("开启通知 (0x\(n.uuid.uuidString))…")
+        p.setNotifyValue(true, for: n)
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor ch: CBCharacteristic, error: Error?) {
-        guard ch.uuid == ioChar?.uuid else { return }
+        guard ch.uuid == notifyChar?.uuid else { return }
         if let e = error {
             state = .failed("开启通知失败：\(e.localizedDescription)")
             scheduleReconnect(delay: 1.5)
@@ -416,13 +448,20 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         }
         guard ch.isNotifying else { return }
 
-        // 极速路径：若无需密码门禁，直接发 0x96 秒拿实时数据（不触发 0x97 蜂鸣）
+        // 极空保护板固件要求先发 0x97 再发 0x96 才会激活 0x02 实时流。
+        // 采用流水线发送（间隔 120ms，不傻等 0x97 完整回包再发 0x96），兼顾秒连与 100% 固件兼容。
         if requirePasswordCheck {
             authenticated = false
+            onDiagnostic?("已发 0x97 校验密码…")
             sendCommand(0x97, preferWithResponse: false)
         } else {
             authenticated = true
-            sendCommand(0x96, preferWithResponse: false)
+            onDiagnostic?("已发 0x97 → 0x96 激活数据流…")
+            sendCommand(0x97, preferWithResponse: false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                guard let self = self, self.peripheral?.state == .connected, !self.receivedFirstDataFrame else { return }
+                self.sendCommand(0x96, preferWithResponse: false)
+            }
         }
         startHandshakeRetry()
     }
@@ -437,6 +476,10 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     private func onNotify(_ chunk: [UInt8]) {
         lastDataAt = Date()
         missedWatchdogTicks = 0
+        totalRxBytes += chunk.count
+        if !receivedFirstDataFrame {
+            onDiagnostic?("正在收包：累计 \(totalRxBytes) B")
+        }
         buffer.append(contentsOf: chunk)
 
         // 在缓冲区内循环查找并切出完整 300 字节帧（兼容粘包与丢包恢复）
@@ -447,11 +490,22 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             guard buffer.count >= JkProtocol.frameSize else { break }
 
             let candidate = Array(buffer[0..<JkProtocol.frameSize])
+            let frameType = candidate[4]
             if JkProtocol.verifyChecksum(candidate) {
+                crcFailCount = 0
                 buffer.removeFirst(JkProtocol.frameSize)
-                handleValidFrame(candidate)
+                handleValidFrame(candidate, strictCrcPassed: true)
+            } else if frameType == 0x01 || frameType == 0x02 || frameType == 0x03 {
+                // 兼容极少数末尾校验字节非标准累加和的固件：连续出现有效类型帧时做物理合理性兜底放行
+                crcFailCount += 1
+                if crcFailCount >= 2 {
+                    buffer.removeFirst(JkProtocol.frameSize)
+                    handleValidFrame(candidate, strictCrcPassed: false)
+                } else {
+                    buffer.removeFirst(4)
+                }
             } else {
-                // CRC 失败：跳过这 4 字节伪帧头继续向后找，避免整包丢弃导致停更
+                // 伪帧头：跳过 4 字节继续向后找
                 buffer.removeFirst(4)
             }
         }
@@ -471,24 +525,40 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         return nil
     }
 
-    private func handleValidFrame(_ frame: [UInt8]) {
+    private func handleValidFrame(_ frame: [UInt8], strictCrcPassed: Bool) {
         switch frame[4] {
         case 0x03: // 设备信息帧
             guard let info = JkProtocol.parseDeviceInfo(frame) else { return }
+            deviceInfoReceived = true
             latestDeviceInfo = info
             legacy24S = info.isLegacy24S
             onDeviceInfo?(info)
             if requirePasswordCheck && !authenticated {
                 evaluatePassword(info)
+            } else if !receivedFirstDataFrame {
+                onDiagnostic?("收到设备信息(\(info.hardwareVersion))，拉取首帧…")
+                sendCommand(0x96, preferWithResponse: false)
+            }
+
+        case 0x01: // 设置帧（0x96 触发后保护板会先回 0x01 再持续推 0x02）
+            if !receivedFirstDataFrame {
+                onDiagnostic?("收到配置帧(0x01)，等待实时电芯帧…")
             }
 
         case 0x02: // 实时电芯与状态帧
             guard authenticated else { return }
             if let data = JkProtocol.parseCellInfo(frame, legacy24S: legacy24S) {
+                // 非严格 CRC 放行时增加物理合理性守门，防止乱码闪屏
+                if !strictCrcPassed {
+                    guard data.totalVoltage > 3.0 && data.totalVoltage < 250.0,
+                          data.soc >= 0 && data.soc <= 100,
+                          data.minCell > 0.5 && data.maxCell < 5.5 else { return }
+                }
                 if !receivedFirstDataFrame {
                     receivedFirstDataFrame = true
                     stopHandshakeRetry()
                     startWatchdog()
+                    onDiagnostic?("")
                     state = .streaming(targetDeviceName)
                 }
                 onData?(data)
@@ -512,18 +582,17 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         }
     }
 
-    // MARK: - 主动请求设备信息（按需，点击“设备信息”时才拉取，避免无谓蜂鸣）
+    // MARK: - 主动请求设备信息
 
     func requestDeviceInfo() {
-        guard !deviceInfoRequested, peripheral?.state == .connected else { return }
-        deviceInfoRequested = true
+        guard !deviceInfoReceived, peripheral?.state == .connected else { return }
         sendCommand(0x97, preferWithResponse: false)
     }
 
     // MARK: - 写指令与快速重试 / 看门狗
 
     private func sendCommand(_ cmd: UInt8, preferWithResponse: Bool) {
-        guard let p = peripheral, p.state == .connected, let ch = ioChar else { return }
+        guard let p = peripheral, p.state == .connected, let ch = writeChar else { return }
         let frame = JkProtocol.requestFrame(cmd: cmd, counter: frameCounter)
         frameCounter = frameCounter &+ 1
 
@@ -538,21 +607,28 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         p.writeValue(frame, for: ch, type: writeType)
     }
 
-    /// 握手阶段 800ms 快速重发，彻底解决首包丢失傻等 5 秒的问题
+    /// 握手阶段 900ms 快速重发，兼顾 0x97 激活与 0x96 拉流
     private func startHandshakeRetry() {
         stopHandshakeRetry()
         handshakeRetries = 0
-        handshakeRetryTimer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { [weak self] _ in
+        handshakeRetryTimer = Timer.scheduledTimer(withTimeInterval: 0.9, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             if self.receivedFirstDataFrame {
                 self.stopHandshakeRetry()
                 return
             }
             self.handshakeRetries += 1
-            if self.handshakeRetries <= 3 {
-                // 第 2 次重试切换 .withResponse 兼容部分严格固件
-                let cmd: UInt8 = (self.requirePasswordCheck && !self.authenticated) ? 0x97 : 0x96
-                self.sendCommand(cmd, preferWithResponse: self.handshakeRetries >= 2)
+            if self.handshakeRetries <= 4 {
+                let useResp = self.handshakeRetries >= 2
+                if !self.deviceInfoReceived {
+                    self.sendCommand(0x97, preferWithResponse: useResp)
+                }
+                if self.authenticated {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                        guard let self = self, !self.receivedFirstDataFrame else { return }
+                        self.sendCommand(0x96, preferWithResponse: useResp)
+                    }
+                }
             } else {
                 self.stopHandshakeRetry()
                 self.startWatchdog()
