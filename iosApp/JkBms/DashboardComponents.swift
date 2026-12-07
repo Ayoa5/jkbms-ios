@@ -131,8 +131,7 @@ private struct FlowTagList: View {
 // MARK: - 顶部核心电量与状态主卡
 struct HeroCard: View {
     let data: BmsData
-    let rangeKm: Double
-    let fullRangeKm: Double
+    let estimate: RangeEstimate
     let isLive: Bool
     let onEditRange: () -> Void
 
@@ -175,16 +174,16 @@ struct HeroCard: View {
 
                 Button(action: onEditRange) {
                     VStack(alignment: .trailing, spacing: 4) {
-                        HStack(spacing: 3) {
-                            Text("预估续航")
+                        HStack(spacing: 4) {
+                            Text(estimate.isLearned ? estimate.confidenceLabel : "预估续航")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Image(systemName: "slider.horizontal.3")
+                                .foregroundStyle(estimate.isLearned ? .green : .secondary)
+                            Image(systemName: estimate.isLearned ? "sparkles" : "slider.horizontal.3")
                                 .font(.caption2)
-                                .foregroundStyle(.blue)
+                                .foregroundStyle(estimate.isLearned ? .green : .blue)
                         }
                         HStack(alignment: .firstTextBaseline, spacing: 2) {
-                            Text(String(format: "%.1f", rangeKm))
+                            Text(String(format: "%.1f", estimate.rangeKm))
                                 .font(.system(size: 36, weight: .semibold, design: .rounded))
                                 .monospacedDigit()
                                 .contentTransition(.numericText())
@@ -193,9 +192,11 @@ struct HeroCard: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(.secondary)
                         }
-                        Text("满电基准 \(Int(fullRangeKm)) km")
+                        Text(estimate.briefSubtitle)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                 }
                 .buttonStyle(.plain)

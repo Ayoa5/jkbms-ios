@@ -8,8 +8,8 @@ options:
 
 settings:
   base:
-    MARKETING_VERSION: "1.1.1"
-    CURRENT_PROJECT_VERSION: "3"
+    MARKETING_VERSION: "1.2.0"
+    CURRENT_PROJECT_VERSION: "4"
     SWIFT_VERSION: "5.9"
     DEVELOPMENT_TEAM: ""
     CODE_SIGN_IDENTITY: ""
@@ -29,6 +29,11 @@ targets:
         UILaunchScreen: {}
         NSBluetoothAlwaysUsageDescription: 需要蓝牙以连接极空 BMS 保护板读取电池数据
         NSBluetoothPeripheralUsageDescription: 需要蓝牙以连接极空 BMS 保护板
+        NSLocationWhenInUseUsageDescription: 用于在骑行时记录行驶里程与轨迹，计算电池真实能耗与预估续航
+        NSLocationAlwaysAndWhenInUseUsageDescription: 用于在你点击「开始骑行」后锁屏放在兜里时继续记录里程与电池耗电，结束行程后自动停止定位
+        UIBackgroundModes:
+          - bluetooth-central
+          - location
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft

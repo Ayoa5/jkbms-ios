@@ -5,69 +5,71 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
+    @State private var selectedTab: Int = 0
     @State private var showCells = false
     @State private var showDevices = false
     @State private var showSettings = false
+    @State private var showManualCalibration = false
     @State private var showAlarmAlert = false
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if verticalSizeClass == .compact, let d = vm.data {
+        Group {
+            if verticalSizeClass == .compact, let d = vm.data {
+                NavigationStack {
                     LandscapeDashboard(
                         data: d,
                         vm: vm,
                         onShowCells: { showCells = true }
                     )
-                } else {
-                    portraitContent
-                }
-            }
-            .background(Color(.systemGroupedBackground))
-            .navigationTitle(vm.currentDeviceTitle)
-            .navigationBarTitleDisplayMode(verticalSizeClass == .compact ? .inline : .large)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    ConnectionStatusPill(vm: vm) {
-                        showDevices = true
+                    .background(Color(.systemGroupedBackground))
+                    .navigationTitle(vm.currentDeviceTitle)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            ConnectionStatusPill(vm: vm) { showDevices = true }
+                        }
+                        ToolbarItemGroup(placement: .topBarTrailing) {
+                            topTrailingButtons
+                        }
                     }
                 }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        vm.toggleKeepScreenOn()
-                    } label: {
-                        Image(systemName: vm.keepScreenOn ? "sun.max.fill" : "sun.max")
-                            .foregroundStyle(vm.keepScreenOn ? .orange : .primary)
-                    }
-                    .accessibilityLabel(vm.keepScreenOn ? "关闭屏幕常亮" : "开启屏幕常亮")
+            } else {
+                TabView(selection: $selectedTab) {
+                    dashboardTab
+                        .tabItem {
+                            Label("仪表", systemImage: "gauge.with.dots.needle.67percent")
+                        }
+                        .tag(0)
 
-                    Button {
-                        showSettings = true
-                    } label: {
-                        Image(systemName: "gearshape")
-                    }
-                    .accessibilityLabel("设置")
+                    TripsTabView(vm: vm)
+                        .tabItem {
+                            Label("行程", systemImage: "map.fill")
+                        }
+                        .tag(1)
                 }
             }
-            .sheet(isPresented: $showCells) {
-                if let d = vm.data {
-                    CellsSheet(data: d)
-                }
+        }
+        .sheet(isPresented: $showCells) {
+            if let d = vm.data {
+                CellsSheet(data: d)
             }
-            .sheet(isPresented: $showDevices) {
-                DeviceManagerSheet(vm: vm)
-            }
-            .sheet(isPresented: $showSettings) {
-                SettingsSheet(vm: vm)
-            }
-            .alert("保护板状态", isPresented: $showAlarmAlert) {
-                Button("知道了", role: .cancel) {}
-            } message: {
-                if let d = vm.data, d.hasAlarms {
-                    Text(d.alarms.joined(separator: "\n"))
-                } else {
-                    Text("保护板各项指标正常，未触发过压、欠压、过流或过温保护。")
-                }
+        }
+        .sheet(isPresented: $showDevices) {
+            DeviceManagerSheet(vm: vm)
+        }
+        .sheet(isPresented: $showSettings) {
+            SettingsSheet(vm: vm)
+        }
+        .sheet(isPresented: $showManualCalibration) {
+            ManualCalibrationSheet(vm: vm)
+        }
+        .alert("保护板状态", isPresented: $showAlarmAlert) {
+            Button("知道了", role: .cancel) {}
+        } message: {
+            if let d = vm.data, d.hasAlarms {
+                Text(d.alarms.joined(separator: "\n"))
+            } else {
+                Text("保护板各项指标正常，未触发过压、欠压、过流或过温保护。")
             }
         }
         .onChange(of: scenePhase) { _, newPhase in
@@ -82,7 +84,44 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 竖屏主界面
+    // MARK: - Tab 1：仪表盘
+
+    private var dashboardTab: some View {
+        NavigationStack {
+            portraitContent
+                .background(Color(.systemGroupedBackground))
+                .navigationTitle(vm.currentDeviceTitle)
+                .navigationBarTitleDisplayMode(.large)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        ConnectionStatusPill(vm: vm) {
+                            showDevices = true
+                        }
+                    }
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        topTrailingButtons
+                    }
+                }
+        }
+    }
+
+    @ViewBuilder
+    private var topTrailingButtons: some View {
+        Button {
+            vm.toggleKeepScreenOn()
+        } label: {
+            Image(systemName: vm.keepScreenOn ? "sun.max.fill" : "sun.max")
+                .foregroundStyle(vm.keepScreenOn ? .orange : .primary)
+        }
+        .accessibilityLabel(vm.keepScreenOn ? "关闭屏幕常亮" : "开启屏幕常亮")
+
+        Button {
+            showSettings = true
+        } label: {
+            Image(systemName: "gearshape")
+        }
+        .accessibilityLabel("设置")
+    }
 
     private var portraitContent: some View {
         ScrollView {
@@ -94,10 +133,13 @@ struct ContentView: View {
                         AlarmBanner(alarms: d.alarms)
                     }
 
+                    ActiveTripBar(vm: vm) {
+                        showManualCalibration = true
+                    }
+
                     HeroCard(
                         data: d,
-                        rangeKm: vm.rangeKm(for: d),
-                        fullRangeKm: vm.fullRangeKm,
+                        estimate: vm.rangeEstimate(for: d),
                         isLive: vm.isLiveData
                     ) {
                         showSettings = true
@@ -185,7 +227,6 @@ private struct EmptyConnectView: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            // 引导主卡
             VStack(spacing: 12) {
                 if vm.connectionState.isBusy || vm.connectionState.isConnectedLike {
                     ProgressView()
@@ -245,7 +286,6 @@ private struct EmptyConnectView: View {
             .background(Color(.secondarySystemGroupedBackground))
             .clipShape(RoundedRectangle(cornerRadius: 18))
 
-            // 已保存的常用设备
             if !vm.savedDevices.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("常用设备")
@@ -284,7 +324,6 @@ private struct EmptyConnectView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 16))
             }
 
-            // 实时发现列表
             if !vm.devices.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("发现附近设备 (\(vm.devices.count))")
@@ -326,7 +365,7 @@ private struct EmptyConnectView: View {
     }
 }
 
-// MARK: - 横屏大字骑行仪表盘
+// MARK: - 横屏大字骑行仪表盘（含实时车速/里程）
 private struct LandscapeDashboard: View {
     let data: BmsData
     @ObservedObject var vm: BmsViewModel
@@ -338,12 +377,12 @@ private struct LandscapeDashboard: View {
     }
 
     var body: some View {
+        let est = vm.rangeEstimate(for: data)
         HStack(spacing: 14) {
-            // 左半屏：大字电量 + 预估续航
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     Text(String(format: "%.0f", data.soc))
-                        .font(.system(size: 64, weight: .bold, design: .rounded))
+                        .font(.system(size: 62, weight: .bold, design: .rounded))
                         .monospacedDigit()
                         .contentTransition(.numericText())
                         .foregroundStyle(vm.isLiveData ? (data.soc <= 20 ? .red : .green) : .secondary)
@@ -353,29 +392,46 @@ private struct LandscapeDashboard: View {
                 }
 
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(String(format: "%.1f", vm.rangeKm(for: data)))
+                    Text(String(format: "%.1f", est.rangeKm))
                         .font(.system(size: 30, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                     Text("km")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                    if est.isLearned {
+                        Text(est.activeZone.label)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.green)
+                    }
                 }
 
                 Spacer(minLength: 0)
 
-                if data.hasAlarms {
+                if let active = vm.tripManager.activeTrip {
+                    HStack(spacing: 8) {
+                        Text(String(format: "本次 %.2f km · %.0f km/h", active.distanceKm, active.currentSpeedKmh))
+                            .font(.caption.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(.blue)
+                        Button("结束") { vm.stopTrip() }
+                            .font(.caption2.weight(.semibold))
+                            .buttonStyle(.bordered)
+                            .tint(.red)
+                            .controlSize(.mini)
+                    }
+                } else if data.hasAlarms {
                     Label("\(data.alarms.count)项保护告警", systemImage: "exclamationmark.octagon.fill")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.red)
-                } else if let eta = data.estimatedTimeText {
-                    Text(eta)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(data.charging ? .blue : .orange)
                 } else {
-                    Text(String(format: "%.1f / %.1f Ah", data.remainAh, data.nominalAh))
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                    Button {
+                        vm.startTrip()
+                    } label: {
+                        Label("开始骑行记录", systemImage: "record.circle")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
                 }
             }
             .padding(18)
@@ -383,7 +439,6 @@ private struct LandscapeDashboard: View {
             .background(Color(.secondarySystemGroupedBackground))
             .clipShape(RoundedRectangle(cornerRadius: 18))
 
-            // 右半屏：2×2 大号核心功率/电流/电压/压差
             VStack(spacing: 10) {
                 HStack(spacing: 10) {
                     LandscapeTile(
@@ -392,9 +447,10 @@ private struct LandscapeDashboard: View {
                         tint: data.charging ? .blue : (data.discharging ? .orange : .primary)
                     )
                     LandscapeTile(
-                        title: "电流",
-                        value: String(format: "%.1f A", abs(data.current)),
-                        tint: data.charging ? .blue : (data.discharging ? .orange : .primary)
+                        title: vm.tripManager.activeTrip != nil ? "当前车速" : "电流",
+                        value: vm.tripManager.activeTrip.map { String(format: "%.0f km/h", $0.currentSpeedKmh) }
+                            ?? String(format: "%.1f A", abs(data.current)),
+                        tint: vm.tripManager.activeTrip != nil ? .blue : (data.charging ? .blue : (data.discharging ? .orange : .primary))
                     )
                 }
                 HStack(spacing: 10) {

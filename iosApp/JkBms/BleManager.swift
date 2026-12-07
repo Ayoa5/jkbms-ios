@@ -53,12 +53,16 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     var onConnectedDevice: ((String, String) -> Void)?
     /// 底层握手与收包诊断摘要（便于快速定位连接卡点）
     var onDiagnostic: ((String) -> Void)?
+    /// 连接各阶段毫秒级耗时统计（建链 / 服务 / 首帧）
+    var onTiming: ((String) -> Void)?
 
-    /// 是否在读取实时数据前强制通过 0x97 校验密码（默认关闭以实现免蜂鸣秒连）
+    /// 是否在读取实时数据前强制通过 0x97 校验密码（默认关闭）
     var requirePasswordCheck: Bool = false
     var password: String = "1234"
     /// 是否扫描所有蓝牙设备（关闭时仅扫描广播 0xFFE0 的极空保护板，速度最快）
     var scanAllDevices: Bool = false
+    /// 行程记录进行中置为 true，退后台时不自动断连，保证锁屏揣兜持续记电
+    var keepAliveInBackground: Bool = false
 
     private(set) var state: ConnectionState = .disconnected {
         didSet {
@@ -77,11 +81,16 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     private var authenticated = true
     private var receivedFirstDataFrame = false
     private var deviceInfoReceived = false
+    private var sentInitial96 = false
     private var legacy24S = false
     private var latestDeviceInfo: DeviceInfo?
     private var totalRxBytes = 0
     private var crcFailCount = 0
     private var triedFallbackDiscoverAllChars = false
+
+    private var tConnectStart = Date()
+    private var tConnected = Date()
+    private var tNotifyReady = Date()
 
     private var found: [String: Device] = [:]
     private var peripherals: [String: CBPeripheral] = [:]
@@ -267,15 +276,16 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
 
     func handleEnterBackground() {
         backgroundDisconnectWork?.cancel()
-        // 退到后台 15 秒后释放保护板单连接蓝牙通道，省电且不霸占保护板
+        // 若正在记录骑行行程，保持蓝牙连接以便锁屏持续采电；否则 60 秒后优雅释放通道
+        guard !keepAliveInBackground else { return }
         let work = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, !self.keepAliveInBackground else { return }
             if self.peripheral != nil {
                 self.disconnect(userInitiated: false)
             }
         }
         backgroundDisconnectWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 15.0, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60.0, execute: work)
     }
 
     func handleBecomeActive(savedName: String? = nil) {
@@ -297,6 +307,7 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         notifyChar = nil
         receivedFirstDataFrame = false
         deviceInfoReceived = false
+        sentInitial96 = false
         triedFallbackDiscoverAllChars = false
         totalRxBytes = 0
         crcFailCount = 0
@@ -305,6 +316,7 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         peripheral = p
         p.delegate = self
 
+        tConnectStart = Date()
         onDiagnostic?("发起 BLE 连接…")
         state = isReconnect ? .reconnecting(targetDeviceName) : .connecting(targetDeviceName)
         central.connect(p, options: nil)
@@ -360,6 +372,7 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
 
     func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
         connectTimeoutWork?.cancel()
+        tConnected = Date()
         if let name = p.name, !name.isEmpty {
             targetDeviceName = name
         }
@@ -405,9 +418,9 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             state = .failed("未发现极空服务 (0xFFE0)")
             return
         }
-        onDiagnostic?("发现 0xFFE1/0xFFE2 特征…")
-        // 定向发现 FFE1/FFE2（避免枚举无关特征，同时兼容读写分离模块）
-        p.discoverCharacteristics([Self.charUUID, Self.writeFallbackCharUUID], for: s)
+        onDiagnostic?("发现 0xFFE1 特征…")
+        // 先定向单查 0xFFE1 减少 GATT 往返，未找到时再自动兜底枚举
+        p.discoverCharacteristics([Self.charUUID], for: s)
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
@@ -447,19 +460,22 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             return
         }
         guard ch.isNotifying else { return }
+        tNotifyReady = Date()
 
         // 极空保护板固件要求先发 0x97 再发 0x96 才会激活 0x02 实时流。
-        // 采用流水线发送（间隔 120ms，不傻等 0x97 完整回包再发 0x96），兼顾秒连与 100% 固件兼容。
+        // 压缩流水线间隔至 45ms，且避免收到 0x03 后二次重发 0x96 导致多吐一整帧 0x01（提速 ~400-600ms）。
         if requirePasswordCheck {
             authenticated = false
             onDiagnostic?("已发 0x97 校验密码…")
             sendCommand(0x97, preferWithResponse: false)
         } else {
             authenticated = true
-            onDiagnostic?("已发 0x97 → 0x96 激活数据流…")
+            sentInitial96 = false
+            onDiagnostic?("极速握手 0x97 → 0x96…")
             sendCommand(0x97, preferWithResponse: false)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-                guard let self = self, self.peripheral?.state == .connected, !self.receivedFirstDataFrame else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) { [weak self] in
+                guard let self = self, self.peripheral?.state == .connected, !self.receivedFirstDataFrame, !self.sentInitial96 else { return }
+                self.sentInitial96 = true
                 self.sendCommand(0x96, preferWithResponse: false)
             }
         }
@@ -535,7 +551,8 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             onDeviceInfo?(info)
             if requirePasswordCheck && !authenticated {
                 evaluatePassword(info)
-            } else if !receivedFirstDataFrame {
+            } else if !receivedFirstDataFrame && !sentInitial96 {
+                sentInitial96 = true
                 onDiagnostic?("收到设备信息(\(info.hardwareVersion))，拉取首帧…")
                 sendCommand(0x96, preferWithResponse: false)
             }
@@ -558,6 +575,12 @@ final class BleManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
                     receivedFirstDataFrame = true
                     stopHandshakeRetry()
                     startWatchdog()
+                    let now = Date()
+                    let msConn = max(Int(tConnected.timeIntervalSince(tConnectStart) * 1000), 0)
+                    let msGatt = max(Int(tNotifyReady.timeIntervalSince(tConnected) * 1000), 0)
+                    let msFrame = max(Int(now.timeIntervalSince(tNotifyReady) * 1000), 0)
+                    let msTotal = max(Int(now.timeIntervalSince(tConnectStart) * 1000), 0)
+                    onTiming?("建链 \(msConn)ms · 特征 \(msGatt)ms · 首帧 \(msFrame)ms（共 \(msTotal)ms）")
                     onDiagnostic?("")
                     state = .streaming(targetDeviceName)
                 }

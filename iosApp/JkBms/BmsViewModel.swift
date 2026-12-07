@@ -16,6 +16,7 @@ final class BmsViewModel: ObservableObject {
     @Published var savedDevices: [SavedDevice] = []
     @Published var deviceInfo: DeviceInfo?
     @Published var diagnosticText: String = ""
+    @Published var lastConnectTiming: String = ""
     @Published var powerHistory: [PowerSample] = []
 
     @Published var fullRangeKm: Double
@@ -25,8 +26,10 @@ final class BmsViewModel: ObservableObject {
     @Published var keepScreenOn: Bool
 
     let ble = BleManager()
+    let tripManager = TripManager()
 
     private let defaults = UserDefaults.standard
+    private var cancellables = Set<AnyCancellable>()
     private var lastCacheSaveAt = Date.distantPast
     private var lastSampleAt = Date.distantPast
     private var lastAlarmMask: UInt32 = 0
@@ -57,6 +60,7 @@ final class BmsViewModel: ObservableObject {
         loadSavedDevices()
         applyKeepScreenOn()
         bindBleCallbacks()
+        bindTripManager()
     }
 
     // MARK: - 派生状态
@@ -117,7 +121,21 @@ final class BmsViewModel: ObservableObject {
     }
 
     func rangeKm(for d: BmsData) -> Double {
-        remainingRangeKm(soc: d.soc, fullRangeKm: fullRangeKm)
+        rangeEstimate(for: d).rangeKm
+    }
+
+    func rangeEstimate(for d: BmsData) -> RangeEstimate {
+        tripManager.estimateRange(for: d, fallbackFullRangeKm: fullRangeKm)
+    }
+
+    func startTrip() {
+        tripManager.startTrip(currentData: data)
+        triggerImpact(.medium)
+    }
+
+    func stopTrip() {
+        _ = tripManager.stopTrip()
+        triggerNotification(.success)
     }
 
     func lastUpdateRelativeText(for d: BmsData) -> String {
@@ -276,6 +294,10 @@ final class BmsViewModel: ObservableObject {
             self?.diagnosticText = msg
         }
 
+        ble.onTiming = { [weak self] timing in
+            self?.lastConnectTiming = timing
+        }
+
         ble.onConnectedDevice = { [weak self] id, name in
             self?.upsertSavedDevice(id: id, bleName: name)
         }
@@ -284,6 +306,7 @@ final class BmsViewModel: ObservableObject {
             guard let self = self else { return }
             self.data = newData
             self.isLiveData = true
+            self.tripManager.ingestBmsData(newData)
             self.appendPowerSampleIfNeeded(newData)
             self.persistCachedDataIfNeeded(newData)
 
@@ -293,6 +316,17 @@ final class BmsViewModel: ObservableObject {
             }
             self.lastAlarmMask = newData.alarmBitmask
         }
+    }
+
+    private func bindTripManager() {
+        tripManager.onRecordingChange = { [weak self] recording in
+            self?.ble.keepAliveInBackground = recording
+        }
+        tripManager.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
     }
 
     private func appendPowerSampleIfNeeded(_ d: BmsData) {

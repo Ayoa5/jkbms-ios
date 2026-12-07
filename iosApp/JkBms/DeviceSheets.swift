@@ -248,6 +248,15 @@ struct DeviceManagerSheet: View {
                         }
                     }
 
+                    if !vm.lastConnectTiming.isEmpty {
+                        LabeledContent("本次连接耗时") {
+                            Text(vm.lastConnectTiming)
+                                .font(.caption2)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
                     if vm.isStreaming {
                         if let info = vm.deviceInfo {
                             LabeledContent("型号", value: info.vendorId.isEmpty ? info.deviceName : info.vendorId)
