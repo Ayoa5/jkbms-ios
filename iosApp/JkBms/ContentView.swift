@@ -1,334 +1,420 @@
 import SwiftUI
 
-// MARK: - 颜色
-private let greenDark = Color(red: 0.06, green: 0.43, blue: 0.34)
-private let green = Color(red: 0.11, green: 0.62, blue: 0.46)
-private let amber = Color(red: 0.73, green: 0.46, blue: 0.09)
-private let red = Color(red: 0.64, green: 0.18, blue: 0.18)
-private let gray = Color(red: 0.53, green: 0.53, blue: 0.5)
-
 struct ContentView: View {
     @StateObject private var vm = BmsViewModel()
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
     @State private var showCells = false
-    @State private var showRange = false
+    @State private var showDevices = false
+    @State private var showSettings = false
+    @State private var showAlarmAlert = false
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 12) {
-                    if let d = vm.data {
-                        HeroCard(data: d, rangeKm: vm.rangeKm(for: d), fullRangeKm: vm.fullRangeKm) { showRange = true }
-                        MetricRow(data: d)
-                        AvgRow(data: d) { showCells = true }
-                        TempRow(data: d)
-                        FooterRow(data: d)
-                    } else {
-                        ConnectPanel(vm: vm)
-                    }
+            Group {
+                if verticalSizeClass == .compact, let d = vm.data {
+                    LandscapeDashboard(
+                        data: d,
+                        vm: vm,
+                        onShowCells: { showCells = true }
+                    )
+                } else {
+                    portraitContent
                 }
-                .padding(16)
             }
             .background(Color(.systemGroupedBackground))
-            .navigationTitle("极空BMS")
+            .navigationTitle(vm.currentDeviceTitle)
+            .navigationBarTitleDisplayMode(verticalSizeClass == .compact ? .inline : .large)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    if vm.data != nil {
-                        Button("断开") { vm.disconnect() }
-                    } else {
-                        Button("扫描") { vm.startScan() }
+                ToolbarItem(placement: .topBarLeading) {
+                    ConnectionStatusPill(vm: vm) {
+                        showDevices = true
                     }
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        vm.toggleKeepScreenOn()
+                    } label: {
+                        Image(systemName: vm.keepScreenOn ? "sun.max.fill" : "sun.max")
+                            .foregroundStyle(vm.keepScreenOn ? .orange : .primary)
+                    }
+                    .accessibilityLabel(vm.keepScreenOn ? "关闭屏幕常亮" : "开启屏幕常亮")
+
+                    Button {
+                        showSettings = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .accessibilityLabel("设置")
                 }
             }
             .sheet(isPresented: $showCells) {
-                if let d = vm.data { CellsSheet(data: d) }
+                if let d = vm.data {
+                    CellsSheet(data: d)
+                }
             }
-            .sheet(isPresented: $showRange) {
-                RangeSheet(initial: vm.fullRangeKm) { vm.setFullRange($0) }
-                    .presentationDetents([.height(260)])
+            .sheet(isPresented: $showDevices) {
+                DeviceManagerSheet(vm: vm)
+            }
+            .sheet(isPresented: $showSettings) {
+                SettingsSheet(vm: vm)
+            }
+            .alert("保护板状态", isPresented: $showAlarmAlert) {
+                Button("知道了", role: .cancel) {}
+            } message: {
+                if let d = vm.data, d.hasAlarms {
+                    Text(d.alarms.joined(separator: "\n"))
+                } else {
+                    Text("保护板各项指标正常，未触发过压、欠压、过流或过温保护。")
+                }
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            switch newPhase {
+            case .active:
+                vm.handleScenePhase(isActive: true)
+            case .background:
+                vm.handleScenePhase(isActive: false)
+            default:
+                break
+            }
+        }
+    }
+
+    // MARK: - 竖屏主界面
+
+    private var portraitContent: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                if let d = vm.data {
+                    ConnectionBanner(vm: vm) { showDevices = true }
+
+                    if d.hasAlarms {
+                        AlarmBanner(alarms: d.alarms)
+                    }
+
+                    HeroCard(
+                        data: d,
+                        rangeKm: vm.rangeKm(for: d),
+                        fullRangeKm: vm.fullRangeKm,
+                        isLive: vm.isLiveData
+                    ) {
+                        showSettings = true
+                    }
+
+                    CoreMetricsGrid(data: d) {
+                        showCells = true
+                    }
+
+                    TempAndProtectionRow(data: d) {
+                        showAlarmAlert = true
+                    }
+
+                    if vm.powerHistory.count >= 2 {
+                        PowerTrendCard(samples: vm.powerHistory)
+                    }
+
+                    BatteryFooterCard(data: d)
+                } else {
+                    EmptyConnectView(vm: vm) {
+                        showSettings = true
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .refreshable {
+            if vm.ble.lastDeviceId != nil && !vm.isStreaming {
+                vm.reconnectLast()
+            } else if !vm.isStreaming {
+                vm.startScan()
             }
         }
     }
 }
 
-// MARK: - 连接面板
-private struct ConnectPanel: View {
+// MARK: - 导航栏实时连接状态胶囊（点按打开设备管理）
+private struct ConnectionStatusPill: View {
     @ObservedObject var vm: BmsViewModel
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(vm.data == nil && (vm.status.contains("已连接") || vm.status.contains("等待")) ? "已连接，等待数据…" : "未连接 BMS")
-                .font(.headline)
-            Text("点击右上角「扫描」搜索附近的 BMS 设备，点选设备连接。")
-                .font(.footnote).foregroundStyle(gray)
-            HStack {
-                Text("蓝牙密码").font(.footnote)
-                TextField("1234", text: Binding(
-                    get: { vm.password },
-                    set: { vm.setPassword($0) }
-                ))
-                .keyboardType(.numberPad)
-                .textFieldStyle(.roundedBorder)
-                .font(.footnote)
-            }
-            if vm.authFailed {
-                Text("密码错误，请核对设备密码（默认 1234）").font(.caption2).foregroundStyle(red)
-            }
-            if !vm.devices.isEmpty {
-                ForEach(vm.devices) { dev in
-                    Button {
-                        vm.connect(dev.id)
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(dev.name).font(.subheadline).fontWeight(.medium)
-                                Text("\(dev.rssi) dBm").font(.caption2).foregroundStyle(gray)
-                            }
-                            Spacer()
-                            Text("连接").font(.subheadline).foregroundStyle(.blue)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    Divider()
-                }
-            }
-            Text(vm.status).font(.caption).foregroundStyle(gray)
-        }
-        .padding(16)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-    }
-}
+    let onTap: () -> Void
 
-// MARK: - 顶部大卡
-private struct HeroCard: View {
-    let data: BmsData
-    let rangeKm: Double
-    let fullRangeKm: Double
-    let onEditRange: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("剩余电量").font(.caption).foregroundStyle(gray)
-                    HStack(alignment: .firstTextBaseline, spacing: 2) {
-                        Text(String(format: "%.1f", data.soc)).font(.system(size: 36, weight: .medium)).foregroundStyle(greenDark)
-                        Text("%").font(.headline).foregroundStyle(gray)
-                    }
-                }
-                Spacer()
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("剩余续航").font(.caption).foregroundStyle(gray)
-                    HStack(alignment: .firstTextBaseline, spacing: 2) {
-                        Text(String(format: "%.1f", rangeKm)).font(.system(size: 36, weight: .medium)).foregroundStyle(greenDark)
-                        Text("km").font(.headline).foregroundStyle(gray)
-                    }
-                }
-            }
-            ProgressView(value: min(max(data.soc, 0), 100), total: 100)
-                .tint(green)
-                .scaleEffect(x: 1, y: 2, anchor: .center)
-            HStack {
-                Text(String(format: "%.1f / %.1f Ah", data.remainAh, data.nominalAh)).font(.caption).foregroundStyle(gray)
-                Spacer()
-                Text(String(format: "%.2f kW", data.powerW / 1000)).font(.caption).foregroundStyle(gray)
-            }
-            Button(action: onEditRange) {
-                Text("满电预设 \(Int(fullRangeKm)) km · 点此修改").font(.caption2).foregroundStyle(.blue)
-            }.buttonStyle(.plain)
-        }
-        .padding(16)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-    }
-}
-
-// MARK: - 三列指标
-private struct MetricRow: View {
-    let data: BmsData
-    var body: some View {
-        HStack(spacing: 8) {
-            MetricTile(label: "总压", value: String(format: "%.2f", data.totalVoltage), unit: "V")
-            MetricTile(label: "电流", value: String(format: "%.1f", data.current), unit: "A")
-            MetricTile(label: "MOS温度", value: String(format: "%.1f", data.mosTemp), unit: "°C")
+    private var dotColor: Color {
+        switch vm.connectionState {
+        case .streaming: return .green
+        case .connected, .connecting, .reconnecting, .scanning: return .orange
+        case .authFailed, .failed, .bluetoothUnavailable: return .red
+        case .disconnected: return .secondary
         }
     }
-}
 
-private struct MetricTile: View {
-    let label: String; let value: String; let unit: String
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label).font(.caption2).foregroundStyle(gray)
-            HStack(alignment: .firstTextBaseline, spacing: 1) {
-                Text(value).font(.system(size: 17, weight: .medium))
-                Text(unit).font(.caption2).foregroundStyle(gray)
+        Button(action: onTap) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 7, height: 7)
+                Text(vm.statusShortText)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.secondary)
             }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-    }
-}
-
-// MARK: - 平均电压 / 压差 / 状态
-private struct AvgRow: View {
-    let data: BmsData
-    let onShowCells: () -> Void
-    var body: some View {
-        HStack(spacing: 8) {
-            Button(action: onShowCells) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("平均电芯电压").font(.caption2).foregroundStyle(gray)
-                    HStack(alignment: .firstTextBaseline, spacing: 1) {
-                        Text(String(format: "%.3f", data.avgCell)).font(.system(size: 17, weight: .medium))
-                        Text("V").font(.caption2).foregroundStyle(gray)
-                    }
-                    Text("点击看各电芯 ›").font(.system(size: 10)).foregroundStyle(.blue)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10)
-                .background(Color(.secondarySystemGroupedBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-            }.buttonStyle(.plain)
-
-            MetricTile(label: "最大压差", value: "\(data.deltaMv)", unit: "mV")
-            VStack(alignment: .leading, spacing: 2) {
-                Text("状态").font(.caption2).foregroundStyle(gray)
-                Text(data.statusText)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(data.charging ? Color.blue : (data.discharging ? greenDark : gray))
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(10)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
             .background(Color(.secondarySystemGroupedBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .clipShape(Capsule())
         }
+        .buttonStyle(.plain)
     }
 }
 
-// MARK: - 温度 / 保护
-private struct TempRow: View {
-    let data: BmsData
-    var body: some View {
-        HStack(spacing: 8) {
-            SmallTile(label: "T1", value: String(format: "%.1f °C", data.temp1))
-            SmallTile(label: "T2", value: String(format: "%.1f °C", data.temp2))
-            SmallTile(label: "保护", value: "正常", color: green)
-        }
-    }
-}
+// MARK: - 首次使用/无缓存时的引导扫描面板
+private struct EmptyConnectView: View {
+    @ObservedObject var vm: BmsViewModel
+    let onOpenSettings: () -> Void
 
-private struct SmallTile: View {
-    let label: String; let value: String; var color: Color = .primary
     var body: some View {
-        HStack {
-            Text(label).font(.caption2).foregroundStyle(gray)
-            Spacer()
-            Text(value).font(.caption).fontWeight(.medium).foregroundStyle(color)
-        }
-        .padding(.horizontal, 12).padding(.vertical, 9)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-    }
-}
+        VStack(spacing: 14) {
+            // 引导主卡
+            VStack(spacing: 12) {
+                Image(systemName: vm.isScanning ? "dot.radiowaves.left.and.right" : "bolt.batteryblock.fill")
+                    .font(.system(size: 38))
+                    .foregroundStyle(vm.isScanning ? .blue : .green)
+                    .symbolEffect(.pulse, isActive: vm.isScanning)
 
-// MARK: - 底部
-private struct FooterRow: View {
-    let data: BmsData
-    var body: some View {
-        HStack {
-            Text("循环 \(data.cycleCount)").font(.caption2).foregroundStyle(gray)
-            Spacer()
-            Text(String(format: "SOH %.0f%%", data.soh)).font(.caption2).foregroundStyle(gray)
-            Spacer()
-            Text(String(format: "满充 %.1f Ah", data.nominalAh)).font(.caption2).foregroundStyle(gray)
-        }
-        .padding(.top, 4)
-    }
-}
+                Text(vm.isScanning ? "正在搜索附近的极空保护板…" : "连接极空 BMS 保护板")
+                    .font(.headline)
 
-// MARK: - 电芯网格弹窗
-private struct CellsSheet: View {
-    let data: BmsData
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 12) {
-                    HStack {
-                        Text("电芯电压 · \(data.cellCount)S").font(.headline)
-                        Spacer()
-                        Text("压差 ").font(.caption).foregroundStyle(gray)
-                        Text("\(data.deltaMv) mV").font(.caption).fontWeight(.medium).foregroundStyle(amber)
-                    }
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
-                        ForEach(0..<data.cellCount, id: \.self) { i in
-                            CellTile(index: i, v: data.cellVoltages[i], maxV: data.maxCell, minV: data.minCell)
+                Text(vm.statusDetailText)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+
+                HStack(spacing: 10) {
+                    if vm.isScanning {
+                        Button("停止扫描") { vm.stopScan() }
+                            .buttonStyle(.bordered)
+                    } else {
+                        Button {
+                            vm.startScan()
+                        } label: {
+                            Label("扫描附近设备", systemImage: "magnifyingglass")
+                                .frame(maxWidth: .infinity)
                         }
+                        .buttonStyle(.borderedProminent)
                     }
-                    HStack(spacing: 16) {
-                        Text("最高 ").font(.caption2).foregroundStyle(gray) +
-                        Text("C\(data.maxCellIndex) \(String(format: "%.3fV", data.maxCell))").font(.caption2).foregroundStyle(greenDark)
-                        Text("最低 ").font(.caption2).foregroundStyle(gray) +
-                        Text("C\(data.minCellIndex) \(String(format: "%.3fV", data.minCell))").font(.caption2).foregroundStyle(red)
+
+                    if vm.isAuthFailed {
+                        Button("改密码") { onOpenSettings() }
+                            .buttonStyle(.bordered)
+                    }
+                }
+                .padding(.top, 4)
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity)
+            .background(Color(.secondarySystemGroupedBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 18))
+
+            // 已保存的常用设备
+            if !vm.savedDevices.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("常用设备")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(vm.savedDevices) { dev in
+                        Button {
+                            vm.connect(dev.id, name: dev.displayName)
+                        } label: {
+                            HStack {
+                                Image(systemName: "clock.fill")
+                                    .foregroundStyle(.blue)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(dev.displayName)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    Text("点击快速直连")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text("连接")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.blue)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.plain)
+                        if dev.id != vm.savedDevices.last?.id {
+                            Divider()
+                        }
                     }
                 }
                 .padding(16)
+                .background(Color(.secondarySystemGroupedBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 16))
             }
-            .navigationTitle("电芯电压")
-            .navigationBarTitleDisplayMode(.inline)
-        }
-    }
-}
 
-private struct CellTile: View {
-    let index: Int; let v: Double; let maxV: Double; let minV: Double
-    var body: some View {
-        let isMax = v >= maxV - 0.0005
-        let isMin = v <= minV + 0.0005
-        let bg = isMax ? Color(red: 0.88, green: 0.96, blue: 0.93) : (isMin ? Color(red: 0.99, green: 0.92, blue: 0.92) : Color(.secondarySystemGroupedBackground))
-        let fg = isMax ? greenDark : (isMin ? red : Color.primary)
-        VStack(spacing: 1) {
-            Text("C\(index + 1)").font(.system(size: 10)).foregroundStyle(fg)
-            Text(String(format: "%.3f", v)).font(.system(size: 12, weight: .medium)).foregroundStyle(fg)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 7)
-        .background(bg)
-        .clipShape(RoundedRectangle(cornerRadius: 6))
-    }
-}
-
-// MARK: - 满电设置
-private struct RangeSheet: View {
-    let initial: Double
-    let onSave: (Double) -> Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var text: String
-
-    init(initial: Double, onSave: @escaping (Double) -> Void) {
-        self.initial = initial
-        self.onSave = onSave
-        _text = State(initialValue: String(Int(initial)))
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("满电续航里程") {
-                    TextField("km", text: $text).keyboardType(.numberPad)
-                }
-            }
-            .navigationTitle("设置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        if let v = Double(text) { onSave(v) }
-                        dismiss()
+            // 实时发现列表
+            if !vm.devices.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("发现附近设备 (\(vm.devices.count))")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(vm.devices) { dev in
+                        Button {
+                            vm.connect(dev.id, name: dev.name)
+                        } label: {
+                            HStack(spacing: 10) {
+                                SignalBars(rssi: dev.rssi)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(dev.name)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    Text("\(dev.rssi) dBm")
+                                        .font(.caption2)
+                                        .monospacedDigit()
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text("连接")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.blue)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.plain)
+                        if dev.id != vm.devices.last?.id {
+                            Divider()
+                        }
                     }
                 }
+                .padding(16)
+                .background(Color(.secondarySystemGroupedBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 16))
             }
         }
+    }
+}
+
+// MARK: - 横屏大字骑行仪表盘
+private struct LandscapeDashboard: View {
+    let data: BmsData
+    @ObservedObject var vm: BmsViewModel
+    let onShowCells: () -> Void
+
+    private var powerText: String {
+        let w = data.absPowerW
+        return w >= 1000 ? String(format: "%.2f kW", w / 1000.0) : String(format: "%.0f W", w)
+    }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            // 左半屏：大字电量 + 预估续航
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(String(format: "%.0f", data.soc))
+                        .font(.system(size: 64, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
+                        .foregroundStyle(vm.isLiveData ? (data.soc <= 20 ? .red : .green) : .secondary)
+                    Text("%")
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(String(format: "%.1f", vm.rangeKm(for: data)))
+                        .font(.system(size: 30, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                    Text("km")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 0)
+
+                if data.hasAlarms {
+                    Label("\(data.alarms.count)项保护告警", systemImage: "exclamationmark.octagon.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.red)
+                } else if let eta = data.estimatedTimeText {
+                    Text(eta)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(data.charging ? .blue : .orange)
+                } else {
+                    Text(String(format: "%.1f / %.1f Ah", data.remainAh, data.nominalAh))
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(18)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .background(Color(.secondarySystemGroupedBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 18))
+
+            // 右半屏：2×2 大号核心功率/电流/电压/压差
+            VStack(spacing: 10) {
+                HStack(spacing: 10) {
+                    LandscapeTile(
+                        title: data.charging ? "充电功率" : "实时功率",
+                        value: powerText,
+                        tint: data.charging ? .blue : (data.discharging ? .orange : .primary)
+                    )
+                    LandscapeTile(
+                        title: "电流",
+                        value: String(format: "%.1f A", abs(data.current)),
+                        tint: data.charging ? .blue : (data.discharging ? .orange : .primary)
+                    )
+                }
+                HStack(spacing: 10) {
+                    LandscapeTile(
+                        title: "总电压",
+                        value: String(format: "%.2f V", data.totalVoltage),
+                        tint: .primary
+                    )
+                    Button(action: onShowCells) {
+                        LandscapeTile(
+                            title: "最大压差 ›",
+                            value: "\(data.deltaMv) mV",
+                            tint: data.deltaMv >= 40 ? .red : (data.deltaMv >= 15 ? .orange : .green)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .padding(14)
+    }
+}
+
+private struct LandscapeTile: View {
+    let title: String
+    let value: String
+    let tint: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            Text(value)
+                .font(.system(size: 26, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .contentTransition(.numericText())
+                .foregroundStyle(tint)
+                .minimumScaleFactor(0.7)
+                .lineLimit(1)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
     }
 }

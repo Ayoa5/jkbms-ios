@@ -1,0 +1,5 @@
+# 本地备份与构建产物不提交版本库
+backup/
+build/
+.DS_Store
+iosApp/*.xcodeproj/
